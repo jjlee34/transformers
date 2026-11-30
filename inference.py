@@ -5,6 +5,7 @@ import os
 import torch
 
 from model import GPT
+from prepare_instruct import make_prompt
 from tokenizer import BPETokenizer
 
 # generates text from a trained checkpoint without retraining
@@ -12,6 +13,9 @@ from tokenizer import BPETokenizer
 #   python inference.py
 #   python inference.py --prompt "Lily had a red ball" --num_samples 3 --temperature 0.7
 #   python inference.py --ckpt checkpoints/rmsnorm.pt
+# instruction prompts, for a fine-tuned model (finetune.py):
+#   python inference.py --ckpt checkpoints/instruct.pt --words "moon, spoon, brave" \
+#       --features "Dialogue, BadEnding" --summary "A girl loses her spoon on a trip to the moon."
 
 def latest_checkpoint():
     # newest file in checkpoints/, falling back to the older single-file location
@@ -54,7 +58,17 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=None, help="set for repeatable output")
     parser.add_argument("--ckpt", default=None, help="default: newest file in checkpoints/")
     parser.add_argument("--tokenizer", default=os.path.join("data", "tokenizer.json"))
+    # any of these builds an instruction prompt in the fine-tuning format instead of --prompt
+    parser.add_argument("--words", help='words the story should use, e.g. "dog, ball, happy"')
+    parser.add_argument("--features", help="Dialogue, BadEnding, Conflict, Foreshadowing, "
+                                           "MoralValue, Twist (comma-separated)")
+    parser.add_argument("--sentence", help="a sentence the story should include")
+    parser.add_argument("--summary", help="what the story should be about")
     args = parser.parse_args()
+
+    instruction = {"Words": args.words, "Features": args.features,
+                   "Random sentence": args.sentence, "Summary": args.summary}
+    prompt = make_prompt(instruction) if any(instruction.values()) else args.prompt
 
     device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     if args.seed is not None:
@@ -69,7 +83,7 @@ if __name__ == "__main__":
         raise SystemExit(f"Checkpoint vocab ({model.token_emb.weight.shape[0]}) doesn't match "
                          f"tokenizer vocab ({tok.vocab_size}); wrong tokenizer for this model?")
 
-    prompt_ids = tok.encode(args.prompt)
+    prompt_ids = tok.encode(prompt)
     for i in range(args.num_samples):
         idx = torch.tensor([prompt_ids], dtype=torch.long, device=device)
         out = model.generate(idx, max_new_tokens=args.max_new_tokens,

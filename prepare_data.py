@@ -21,11 +21,11 @@ VOCAB_SIZE = 2048
 TOKENIZER_TRAIN_CHARS = 5_000_000
 EOT = "<|endoftext|>"
 
-def download(name, max_bytes=None):
+def download(name, max_bytes=None, base_url=BASE_URL):
     path = os.path.join(DATA_DIR, name)
     if os.path.exists(path):
         return path
-    req = urllib.request.Request(BASE_URL + name)
+    req = urllib.request.Request(base_url + name)
     if max_bytes is not None:
         # HTTP range request: only fetch the start of the file
         req.add_header("Range", f"bytes=0-{max_bytes - 1}")
