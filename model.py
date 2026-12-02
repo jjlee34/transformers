@@ -7,6 +7,7 @@ import math
 #   norm="rmsnorm"  -> RMSNorm instead of LayerNorm
 #   pos="rope"      -> rotary position embeddings instead of a learned pos_emb table
 #   mlp="swiglu"    -> gated SwiGLU MLP instead of the GELU MLP
+#   n_kv_heads=2    -> grouped-query attention: query heads share fewer key/value heads
 # the defaults ("layernorm", "learned", "gelu") are the original GPT-2 model
 
 class RMSNorm(nn.Module):
@@ -54,7 +55,8 @@ class Rotary(nn.Module):
         return rotated.flatten(-2)
 
 class MultiHeadSelfAttention(nn.Module):
-    def __init__(self, d_model, n_heads, max_seq_len=1024, dropout=0.0, rope=False):
+    def __init__(self, d_model, n_heads, max_seq_len=1024, dropout=0.0, rope=False,
+                 n_kv_heads=None):
         super().__init__()
         assert d_model % n_heads == 0
 
@@ -62,8 +64,18 @@ class MultiHeadSelfAttention(nn.Module):
         self.n_heads = n_heads
         self.d_head = d_model // n_heads
 
-        # one combined projection for q, k, v for efficiency
-        self.qkv_proj = nn.Linear(d_model, 3 * d_model)
+        # grouped-query attention (GQA): the n_heads query heads share n_kv_heads key/value
+        # heads, n_heads // n_kv_heads query heads per group. this shrinks the k/v
+        # projections and, above all, the KV cache. n_kv_heads == n_heads is ordinary
+        # multi-head attention; n_kv_heads == 1 is multi-query attention (MQA)
+        self.n_kv_heads = n_kv_heads or n_heads
+        assert n_heads % self.n_kv_heads == 0, "n_heads must be a multiple of n_kv_heads"
+        self.n_groups = n_heads // self.n_kv_heads
+        self.kv_dim = self.n_kv_heads * self.d_head
+
+        # one combined projection for q, k, v for efficiency. q always has d_model outputs;
+        # k and v have kv_dim each, which is d_model again without GQA (so 3 * d_model)
+        self.qkv_proj = nn.Linear(d_model, d_model + 2 * self.kv_dim)
         self.out_proj = nn.Linear(d_model, d_model)
         self.dropout = nn.Dropout(dropout)
 
@@ -81,15 +93,15 @@ class MultiHeadSelfAttention(nn.Module):
         # how many tokens are already cached; the new ones start at this position
         past = cache["k"].shape[-2] if cache else 0
 
-        # (B, T, 3*C)
+        # (B, T, C + 2*kv_dim)
         qkv = self.qkv_proj(x)
-        # each (B, T, C)
-        q, k, v = qkv.split(self.d_model, dim=-1)
+        # q: (B, T, C), k and v: (B, T, kv_dim)
+        q, k, v = qkv.split([self.d_model, self.kv_dim, self.kv_dim], dim=-1)
 
-        # splitting d_model into different attention heads
+        # splitting into attention heads: n_heads for q, n_kv_heads for k and v
         q = q.view(B, T, self.n_heads, self.d_head).transpose(1, 2)
-        k = k.view(B, T, self.n_heads, self.d_head).transpose(1, 2)
-        v = v.view(B, T, self.n_heads, self.d_head).transpose(1, 2)
+        k = k.view(B, T, self.n_kv_heads, self.d_head).transpose(1, 2)
+        v = v.view(B, T, self.n_kv_heads, self.d_head).transpose(1, 2)
 
         # RoPE puts position into q and k only; v carries content and is left alone
         if self.rotary is not None:
@@ -104,6 +116,14 @@ class MultiHeadSelfAttention(nn.Module):
                 k = torch.cat([cache["k"], k], dim=-2)
                 v = torch.cat([cache["v"], v], dim=-2)
             cache["k"], cache["v"] = k, v
+
+        # GQA: give every query head its group's k and v. repeat_interleave copies each
+        # kv head n_groups times in a row, so query heads 0..n_groups-1 use kv head 0,
+        # the next n_groups use kv head 1, and so on. this happens after the cache, so
+        # the cache keeps only the n_kv_heads heads; that is the memory saving
+        if self.n_groups > 1:
+            k = k.repeat_interleave(self.n_groups, dim=1)
+            v = v.repeat_interleave(self.n_groups, dim=1)
 
         # scaled dot-product attention. q: (B, H, T, d_head), k: (B, H, past + T, d_head)
         attn_scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
@@ -163,10 +183,11 @@ class SwiGLU(nn.Module):
 
 class TransformerBlock(nn.Module):
     def __init__(self, d_model, n_heads, max_seq_len=1024, dropout=0.0,
-                 norm="layernorm", rope=False, mlp="gelu"):
+                 norm="layernorm", rope=False, mlp="gelu", n_kv_heads=None):
         super().__init__()
         self.ln1 = make_norm(norm, d_model)
-        self.attn = MultiHeadSelfAttention(d_model, n_heads, max_seq_len, dropout, rope)
+        self.attn = MultiHeadSelfAttention(d_model, n_heads, max_seq_len, dropout, rope,
+                                           n_kv_heads)
         self.ln2 = make_norm(norm, d_model)
         if mlp == "gelu":
             self.mlp = MLP(d_model, dropout=dropout)
@@ -183,7 +204,7 @@ class TransformerBlock(nn.Module):
 class GPT(nn.Module):
     def __init__(self, vocab_size, d_model=128, n_heads=4, n_layers=4,
                  max_seq_len=256, dropout=0.0,
-                 norm="layernorm", pos="learned", mlp="gelu"):
+                 norm="layernorm", pos="learned", mlp="gelu", n_kv_heads=None):
         super().__init__()
         self.max_seq_len = max_seq_len
 
@@ -199,7 +220,7 @@ class GPT(nn.Module):
 
         self.blocks = nn.ModuleList([
             TransformerBlock(d_model, n_heads, max_seq_len, dropout,
-                             norm=norm, rope=(pos == "rope"), mlp=mlp)
+                             norm=norm, rope=(pos == "rope"), mlp=mlp, n_kv_heads=n_kv_heads)
             for _ in range(n_layers)
         ])
 

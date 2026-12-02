@@ -26,7 +26,8 @@ def load_model(path, device):
     ckpt = torch.load(path, map_location=device)
     if "config" in ckpt:
         config, state = ckpt["config"], ckpt["model"]
-        arch = ", ".join(f"{k}={config[k]}" for k in ("norm", "pos", "mlp") if k in config)
+        arch = ", ".join(f"{k}={config[k]}" for k in ("norm", "pos", "mlp", "n_kv_heads")
+                         if config.get(k) is not None)
         print(f"Loaded {path} (step {ckpt['step']}, val loss {ckpt['val_loss']:.3f}"
               f"{', ' + arch if arch else ''})")
     else:

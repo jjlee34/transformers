@@ -18,6 +18,8 @@ parser.add_argument("--steps", type=int, default=None, help="training steps (def
 parser.add_argument("--norm", default="layernorm", choices=["layernorm", "rmsnorm"])
 parser.add_argument("--pos", default="learned", choices=["learned", "rope"])
 parser.add_argument("--mlp", default="gelu", choices=["gelu", "swiglu"])
+parser.add_argument("--n_kv_heads", type=int, default=None,
+                    help="key/value heads for grouped-query attention (default: one per query head)")
 parser.add_argument("--seed", type=int, default=0)
 args = parser.parse_args()
 
@@ -68,6 +70,7 @@ MODEL_CONFIG = dict(
     norm=args.norm,
     pos=args.pos,
     mlp=args.mlp,
+    n_kv_heads=args.n_kv_heads,
 )
 model = GPT(**MODEL_CONFIG).to(device)
 
@@ -130,7 +133,8 @@ def estimate_loss(eval_iters=50):
     model.train()
     return out
 
-print(f"Run '{args.name}': norm={args.norm} pos={args.pos} mlp={args.mlp} seed={args.seed}")
+print(f"Run '{args.name}': norm={args.norm} pos={args.pos} mlp={args.mlp} "
+      f"n_kv_heads={args.n_kv_heads or MODEL_CONFIG['n_heads']} seed={args.seed}")
 print(f"\nTraining for {MAX_STEPS} steps ({MAX_STEPS * TOKENS_PER_STEP / len(train_data):.2f} epochs, "
       f"{MAX_STEPS * TOKENS_PER_STEP:,} tokens) on {device}...")
 print(f"Logging to {LOG_PATH}")
