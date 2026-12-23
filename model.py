@@ -8,7 +8,9 @@ import math
 #   pos="rope"      -> rotary position embeddings instead of a learned pos_emb table
 #   mlp="swiglu"    -> gated SwiGLU MLP instead of the GELU MLP
 #   n_kv_heads=2    -> grouped-query attention: query heads share fewer key/value heads
-# the defaults ("layernorm", "learned", "gelu") are the original GPT-2 model
+# the defaults ("layernorm", "learned", "gelu") are the original GPT-2 model.
+# attn="sdpa" computes the same attention with PyTorch's fused function instead of
+# the step-by-step version; it changes speed and memory, not what the model computes
 
 class RMSNorm(nn.Module):
     # LayerNorm subtracts the mean, divides by the std, then scales and shifts.
@@ -56,10 +58,14 @@ class Rotary(nn.Module):
 
 class MultiHeadSelfAttention(nn.Module):
     def __init__(self, d_model, n_heads, max_seq_len=1024, dropout=0.0, rope=False,
-                 n_kv_heads=None):
+                 n_kv_heads=None, attn="manual"):
         super().__init__()
         assert d_model % n_heads == 0
+        if attn not in ("manual", "sdpa"):
+            raise ValueError(f"unknown attn {attn!r}")
+        self.attn_impl = attn
 
+        self.max_seq_len = max_seq_len
         self.d_model = d_model
         self.n_heads = n_heads
         self.d_head = d_model // n_heads
@@ -91,7 +97,7 @@ class MultiHeadSelfAttention(nn.Module):
         # batch, sequence length, and d_model
         B, T, C = x.shape
         # how many tokens are already cached; the new ones start at this position
-        past = cache["k"].shape[-2] if cache else 0
+        past = cache["len"] if cache else 0
 
         # (B, T, C + 2*kv_dim)
         qkv = self.qkv_proj(x)
@@ -109,44 +115,56 @@ class MultiHeadSelfAttention(nn.Module):
             k = self.rotary(k, offset=past)
 
         # KV cache: earlier tokens' k and v never change (causal attention means a token
-        # only sees what came before it), so store them and append the new ones.
-        # q is only needed for the new tokens, since only they need an output
+        # only sees what came before it), so store them and add the new ones.
+        # q is only needed for the new tokens, since only they need an output.
+        # the cache is one buffer with room for max_seq_len tokens, made on the first
+        # call. each call writes its new k and v into the next free slots, so nothing
+        # is copied; torch.cat would copy the whole cache into a new tensor every step
         if cache is not None:
-            if cache:
-                k = torch.cat([cache["k"], k], dim=-2)
-                v = torch.cat([cache["v"], v], dim=-2)
-            cache["k"], cache["v"] = k, v
+            if not cache:
+                shape = (B, self.n_kv_heads, self.max_seq_len, self.d_head)
+                cache["k"], cache["v"] = k.new_zeros(shape), v.new_zeros(shape)
+            cache["k"][:, :, past:past + T] = k
+            cache["v"][:, :, past:past + T] = v
+            cache["len"] = past + T
+            # attention uses the filled slots only: a view of the buffer, not a copy
+            k, v = cache["k"][:, :, :past + T], cache["v"][:, :, :past + T]
 
-        # GQA: give every query head its group's k and v. repeat_interleave copies each
-        # kv head n_groups times in a row, so query heads 0..n_groups-1 use kv head 0,
-        # the next n_groups use kv head 1, and so on. this happens after the cache, so
-        # the cache keeps only the n_kv_heads heads; that is the memory saving
-        if self.n_groups > 1:
-            k = k.repeat_interleave(self.n_groups, dim=1)
-            v = v.repeat_interleave(self.n_groups, dim=1)
+        # the T queries sit at positions past .. past+T-1, so they need those rows of
+        # the causal mask, and columns for every key up to past+T
+        mask = self.causal_mask[past:past + T, :past + T]
 
-        # scaled dot-product attention. q: (B, H, T, d_head), k: (B, H, past + T, d_head)
-        attn_scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        if self.attn_impl == "sdpa":
+            # one fused call for everything below: scale, mask, softmax, dropout, @ v.
+            # enable_gqa lets each query head use its group's kv head without our
+            # repeat_interleave copy. on CUDA it runs FlashAttention, which is faster and
+            # never stores the (T, T) score matrix. on MPS (measured here) training speed
+            # and memory are the same as manual, but generation is ~2x faster: the manual
+            # ops slow down when the number of cached keys changes every step, this doesn't
+            out = F.scaled_dot_product_attention(
+                q, k, v,
+                # with no cached tokens this is the plain causal mask, which SDPA builds
+                # itself; one new token may see every cached token, so needs no mask
+                attn_mask=None if past == 0 or T == 1 else mask,
+                is_causal=(past == 0 and T > 1),
+                dropout_p=self.dropout.p if self.training else 0.0,
+                enable_gqa=self.n_groups > 1,
+            )
+        else:
+            # GQA: give every query head its group's k and v. repeat_interleave copies
+            # each kv head n_groups times in a row, so query heads 0..n_groups-1 use kv
+            # head 0, the next n_groups use kv head 1, and so on. this happens after the
+            # cache, so the cache keeps only the n_kv_heads heads; that is the memory saving
+            if self.n_groups > 1:
+                k = k.repeat_interleave(self.n_groups, dim=1)
+                v = v.repeat_interleave(self.n_groups, dim=1)
 
-        # apply causal mask. the T queries sit at positions past .. past+T-1, so take
-        # those rows of the mask, and columns for every key up to past+T
-        attn_scores = attn_scores.masked_fill(
-            ~self.causal_mask[past:past + T, :past + T], float('-inf'))
-
-        attn_weights = F.softmax(attn_scores, dim=-1)
-        attn_weights = self.dropout(attn_weights)
-        out = attn_weights @ v
-
-        # the four steps above can be replaced by one fused call. it computes the
-        # same thing without storing the (T, T) score matrix; on CUDA it uses
-        # FlashAttention and is much faster, but on MPS it measured ~5% slower here.
-        # it scales by 1/sqrt(d_head) itself, and is_causal=True applies the mask,
-        # so the causal_mask buffer in __init__ would no longer be needed.
-        # out = F.scaled_dot_product_attention(
-        #     q, k, v,
-        #     is_causal=True,
-        #     dropout_p=self.dropout.p if self.training else 0.0,
-        # )
+            # scaled dot-product attention. q: (B, H, T, d_head), k: (B, H, past + T, d_head)
+            attn_scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+            attn_scores = attn_scores.masked_fill(~mask, float('-inf'))
+            attn_weights = F.softmax(attn_scores, dim=-1)
+            attn_weights = self.dropout(attn_weights)
+            out = attn_weights @ v
 
         # merge heads back into (B, T, C)
         out = out.transpose(1, 2). contiguous().view(B, T, C)
@@ -183,11 +201,11 @@ class SwiGLU(nn.Module):
 
 class TransformerBlock(nn.Module):
     def __init__(self, d_model, n_heads, max_seq_len=1024, dropout=0.0,
-                 norm="layernorm", rope=False, mlp="gelu", n_kv_heads=None):
+                 norm="layernorm", rope=False, mlp="gelu", n_kv_heads=None, attn="manual"):
         super().__init__()
         self.ln1 = make_norm(norm, d_model)
         self.attn = MultiHeadSelfAttention(d_model, n_heads, max_seq_len, dropout, rope,
-                                           n_kv_heads)
+                                           n_kv_heads, attn)
         self.ln2 = make_norm(norm, d_model)
         if mlp == "gelu":
             self.mlp = MLP(d_model, dropout=dropout)
@@ -204,7 +222,8 @@ class TransformerBlock(nn.Module):
 class GPT(nn.Module):
     def __init__(self, vocab_size, d_model=128, n_heads=4, n_layers=4,
                  max_seq_len=256, dropout=0.0,
-                 norm="layernorm", pos="learned", mlp="gelu", n_kv_heads=None):
+                 norm="layernorm", pos="learned", mlp="gelu", n_kv_heads=None,
+                 attn="manual"):
         super().__init__()
         self.max_seq_len = max_seq_len
 
@@ -220,7 +239,8 @@ class GPT(nn.Module):
 
         self.blocks = nn.ModuleList([
             TransformerBlock(d_model, n_heads, max_seq_len, dropout,
-                             norm=norm, rope=(pos == "rope"), mlp=mlp, n_kv_heads=n_kv_heads)
+                             norm=norm, rope=(pos == "rope"), mlp=mlp, n_kv_heads=n_kv_heads,
+                             attn=attn)
             for _ in range(n_layers)
         ])
 
@@ -243,7 +263,7 @@ class GPT(nn.Module):
         # B: batch size, T: length of sequences (context window)
         # caches: None in training; in generation, one dict per block (see generate)
         B, T = idx.shape
-        past = caches[0]["k"].shape[-2] if caches and caches[0] else 0
+        past = caches[0]["len"] if caches and caches[0] else 0
         assert past + T <= self.max_seq_len, \
             f"sequence length {past + T} exceeds max_seq_len {self.max_seq_len}"
 

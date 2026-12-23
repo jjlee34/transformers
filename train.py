@@ -20,6 +20,9 @@ parser.add_argument("--pos", default="learned", choices=["learned", "rope"])
 parser.add_argument("--mlp", default="gelu", choices=["gelu", "swiglu"])
 parser.add_argument("--n_kv_heads", type=int, default=None,
                     help="key/value heads for grouped-query attention (default: one per query head)")
+parser.add_argument("--attn", default="manual", choices=["manual", "sdpa"],
+                    help="step-by-step or fused attention: same math, so not saved in the "
+                         "checkpoint; manual keeps runs identical to the earlier ones")
 parser.add_argument("--seed", type=int, default=0)
 args = parser.parse_args()
 
@@ -72,7 +75,7 @@ MODEL_CONFIG = dict(
     mlp=args.mlp,
     n_kv_heads=args.n_kv_heads,
 )
-model = GPT(**MODEL_CONFIG).to(device)
+model = GPT(**MODEL_CONFIG, attn=args.attn).to(device)
 
 n_params = sum(p.numel() for p in model.parameters())
 print(f"\nModel parameters: {n_params:,}")
@@ -134,7 +137,7 @@ def estimate_loss(eval_iters=50):
     return out
 
 print(f"Run '{args.name}': norm={args.norm} pos={args.pos} mlp={args.mlp} "
-      f"n_kv_heads={args.n_kv_heads or MODEL_CONFIG['n_heads']} seed={args.seed}")
+      f"n_kv_heads={args.n_kv_heads or MODEL_CONFIG['n_heads']} attn={args.attn} seed={args.seed}")
 print(f"\nTraining for {MAX_STEPS} steps ({MAX_STEPS * TOKENS_PER_STEP / len(train_data):.2f} epochs, "
       f"{MAX_STEPS * TOKENS_PER_STEP:,} tokens) on {device}...")
 print(f"Logging to {LOG_PATH}")
